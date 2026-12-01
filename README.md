@@ -1,5 +1,7 @@
 # FFXIV 파일 복구 스크립트
 
+[English](README.en.md)
+
 파이널 판타지 XIV 한국 서버의 손상되거나 누락된 게임 파일을 복구하는 PowerShell 스크립트
 
 ## 사전 요구사항
@@ -130,7 +132,7 @@ pwsh -ExecutionPolicy Bypass .\patch.ps1
 
 ## 📄 라이선스
 
-이 스크립트는 교육 및 개인 사용 목적으로 제공됩니다. 게임 파일 자체는 Square Enix의 지적 재산입니다.
+이 스크립트는 MIT 라이선스([LICENSE](LICENSE))로 배포됩니다. 게임 파일 자체는 Square Enix의 지적 재산입니다.
 
 ## 🙋 FAQ
 
@@ -138,7 +140,7 @@ pwsh -ExecutionPolicy Bypass .\patch.ps1
 A: 아니요. 이 도구는 **파일 복구 전용**입니다. 정상적인 게임 업데이트는 공식 런처를 사용하세요.
 
 **Q: 안전한가요?**  
-A: 공식 한국 서버(`fcdp.ff14.co.kr`)에서 파일을 다운로드하며, 별도 폴더에 저장 후 수동으로 복사하므로 안전합니다.
+A: 파일 목록과 파일을 공식 한국 서버(`fcdp.ff14.co.kr`)에서 HTTPS로 받고, 다른 호스트 주소나 게임 폴더 밖을 가리키는 파일 이름이 목록에 있으면 아무것도 받지 않고 멈춥니다. 받은 파일은 크기와 MD5 해시를 확인한 뒤 별도 폴더에 저장되며, 게임 폴더에는 사용자가 직접 복사합니다.
 
 **Q: 모든 파일을 강제로 다시 받고 싶어요**  
 A: `-Force` 옵션을 추가하세요 (현재 버전에는 미구현)
@@ -150,6 +152,6 @@ A: `-Force` 옵션을 추가하세요 (현재 버전에는 미구현)
 ```powershell
 winget install Microsoft.PowerShell
 Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
-Unblock-File .\patch-realtime-fixed.ps1
-pwsh .\patch-realtime-fixed.ps1
+Unblock-File .\patch.ps1
+pwsh .\patch.ps1
 ```
