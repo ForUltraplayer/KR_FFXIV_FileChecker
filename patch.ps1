@@ -1,4 +1,4 @@
-# 0. 게임과 런쳐를 끕니다
+﻿# 0. 게임과 런쳐를 끕니다
 # 1. 우상단의 Raw 버튼을 눌러서 game/ 폴더 안에다 이 스크립트를 저장하세요
 # 2. 우클릭 - Powershell로 실행
 #    스크립트가 게임 파일이 깨졌는지 확인하고, 깨진 파일을 별도 폴더에 다시 다운로드합니다
@@ -15,12 +15,16 @@ param (
 if (-Not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] 'Administrator')) {
     if ([int](Get-CimInstance -Class Win32_OperatingSystem | Select-Object -ExpandProperty BuildNumber) -ge 6000) {
         $CurrentDirectory = $PWD.Path
-        $CommandLine = "-File `"" + $MyInvocation.MyCommand.Path + "`" " + 
+        # The elevated process does not inherit a process-scoped execution policy, so pass Bypass explicitly.
+        $CommandLine = "-ExecutionPolicy Bypass " +
+                      "-File `"" + $MyInvocation.MyCommand.Path + "`" " +
                       "-WorkingDirectory `"$CurrentDirectory`" " +
                       "-Parallel $Parallel " +
                       $MyInvocation.UnboundArguments
-        
-        Start-Process -FilePath PowerShell.exe -Verb Runas -ArgumentList $CommandLine
+        # Re-launch with the same edition (pwsh 7 or Windows PowerShell 5.1) that is running now.
+        $HostExe = if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh.exe' } else { Join-Path $PSHOME 'powershell.exe' }
+
+        Start-Process -FilePath $HostExe -Verb Runas -ArgumentList $CommandLine
         Exit
     }
 }
@@ -28,9 +32,39 @@ if ($WorkingDirectory) {
     Set-Location -Path $WorkingDirectory
     Write-Host "Working Directory: $WorkingDirectory"
 }
+$AllowedHosts = @('fcdp.ff14.co.kr')
+# Returns an https URL string, or $null if the URL is not http/https on an allowed host.
+# The file list still advertises http:// download URLs; the same host serves the same files over https.
+function ConvertTo-AllowedHttpsUrl {
+    param([string]$Url)
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) { return $null }
+    if (@('http', 'https') -notcontains $uri.Scheme) { return $null }
+    if ($AllowedHosts -notcontains $uri.Host) { return $null }
+    $builder = [UriBuilder]::new($uri)
+    $builder.Scheme = 'https'
+    $builder.Port = -1
+    return $builder.Uri.AbsoluteUri
+}
+# Returns the absolute path of $RelativePath under $Root, or $null if it is unsafe or would leave $Root.
+# The file list names files like "/movie/ex1/00004.bk2", so a single leading "/" means "from the root".
+function Resolve-SafeChildPath {
+    param([string]$Root, [string]$RelativePath)
+    $rel = $RelativePath -replace '^/', ''
+    if ([string]::IsNullOrWhiteSpace($rel) -or $rel -match '^[\\/]') { return $null }
+    $invalidChars = [IO.Path]::GetInvalidFileNameChars()
+    $badSegments = @($rel -split '[\\/]' | Where-Object {
+        $_ -eq '' -or $_ -eq '.' -or $_ -eq '..' -or $_.IndexOfAny($invalidChars) -ge 0 -or $_ -ne $_.TrimEnd(' ', '.')
+    })
+    if ($badSegments.Count -gt 0) { return $null }
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $full = [IO.Path]::GetFullPath([IO.Path]::Combine($rootFull, $rel))
+    if (-not $full.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    return $full
+}
 # Get JSON data
 try {
-    $JSON = Invoke-RestMethod -Uri "http://fcdp.ff14.co.kr/FileListGame.json" -ErrorAction Stop
+    $JSON = Invoke-RestMethod -Uri "https://fcdp.ff14.co.kr/FileListGame.json" -ErrorAction Stop
 }
 catch {
     Write-Host "ERROR: Failed to download file list from server." -ForegroundColor Red
@@ -39,8 +73,20 @@ catch {
     Read-Host "Press Enter to exit"
     exit 1
 }
-$VERSION = $JSON.Version
-$BASE_URL = $JSON.URL
+$VERSION = [string]$JSON.Version
+$BASE_URL = ConvertTo-AllowedHttpsUrl -Url $JSON.URL
+# Version becomes part of the output folder name, so allow only dotted numbers such as 2026.12.01.01.
+if ($VERSION -notmatch '^[0-9]+(\.[0-9]+)*$' -or -not $BASE_URL) {
+    Write-Host "ERROR: The file list has an unexpected Version or URL. Nothing was downloaded." -ForegroundColor Red
+    Write-Host "  Version: $($JSON.Version)" -ForegroundColor Red
+    Write-Host "  URL: $($JSON.URL)" -ForegroundColor Red
+    Read-Host "Press Enter to exit"
+    exit 1
+}
+$BASE_URL = $BASE_URL.TrimEnd('/')
+# Absolute paths: background jobs do not share this session's current directory.
+$GameRoot = (Get-Location).ProviderPath
+$TargetRoot = [IO.Path]::GetFullPath([IO.Path]::Combine($GameRoot, '..', "game-$VERSION"))
 Write-Host "Version: $VERSION"
 Write-Host "Base URL: $BASE_URL"
 Write-Host "Parallel Download: $Parallel threads"
@@ -112,17 +158,28 @@ foreach ($file in $JSON.FileList) {
         continue
     }
     $checkedCount++
+    $localPath = Resolve-SafeChildPath -Root $GameRoot -RelativePath $path
+    $targetPath = Resolve-SafeChildPath -Root $TargetRoot -RelativePath $path
+    $url = ConvertTo-AllowedHttpsUrl -Url ("$BASE_URL/" + (($path -replace '^/', '') -replace '\\', '/'))
+    if (-not $localPath -or -not $targetPath -or -not $url) {
+        Write-Host ""
+        Write-Host "ERROR: The file list has an unsafe file name. Nothing was downloaded." -ForegroundColor Red
+        Write-Host "  Name: $path" -ForegroundColor Red
+        Read-Host "Press Enter to exit"
+        exit 1
+    }
     $percent = [math]::Floor(($checkedCount / $totalFiles) * 100)
     $progressBar = Get-ProgressBar -Percent $percent -Width 30
     $statusLine = "`rChecking: $progressBar {0,3}% ({1}/{2}) | Corrupt: {3}" -f $percent, $checkedCount, $totalFiles, $corruptCount
     Write-Host $statusLine -NoNewline
-    if (-not (Test-FileIntegrity -Path ".\$path" -ExpectedSize $size -ExpectedHash $hash)) {
+    if (-not (Test-FileIntegrity -Path $localPath -ExpectedSize $size -ExpectedHash $hash)) {
         $corruptCount++
         $downloadList.Add(@{
             Name = $path
             Size = $size
             Hash = $hash
-            Url = "$BASE_URL$path"
+            Url = $url
+            TargetPath = $targetPath
             ShortName = Split-Path -Path $path -Leaf
         }) | Out-Null
     }
@@ -131,6 +188,7 @@ Write-Host ""
 Write-Host "Check complete: $totalFiles files scanned, $corruptCount corrupted." -ForegroundColor Green
 if ($downloadList.Count -eq 0) {
     Write-Host "`n=== All files are OK! ===" -ForegroundColor Green
+    Read-Host "Press Enter to exit"
     exit 0
 }
 $totalSize = ($downloadList | ForEach-Object { $_.Size } | Measure-Object -Sum).Sum
@@ -160,7 +218,7 @@ while ($completed -lt $downloadList.Count) {
     # 1. 새 Job 시작 (동시 실행 제한)
     while ($nextJobIndex -lt $downloadList.Count -and (Get-Job -State Running).Count -lt $Parallel) {
         $item = $downloadList[$nextJobIndex]
-        $targetPath = Join-Path -Path "..\game-$VERSION" -ChildPath $item.Name
+        $targetPath = $item.TargetPath
         $targetDir = Split-Path -Path $targetPath -Parent
         
         if (-not (Test-Path $targetDir)) {
@@ -375,5 +433,6 @@ if ($failed.Count -gt 0) {
     }
     Write-Host "`nYou can run this script again to retry failed downloads." -ForegroundColor Yellow
 }
-Write-Host "`nDownloaded files location: ..\game-$VERSION" -ForegroundColor Yellow
+Write-Host "`nDownloaded files location: $TargetRoot" -ForegroundColor Yellow
 Write-Host "Please copy contents to game folder and overwrite." -ForegroundColor Yellow
+Read-Host "Press Enter to exit"
